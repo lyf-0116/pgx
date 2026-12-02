@@ -528,13 +528,7 @@ optionLoop:
 
 	defer func() {
 		if err != nil {
-			if sc := c.statementCache; sc != nil {
-				sc.Invalidate(sql)
-			}
-
-			if sc := c.descriptionCache; sc != nil {
-				sc.Invalidate(sql)
-			}
+			c.invalidateCachedStatementOnError(sql, true)
 		}
 	}()
 
@@ -635,7 +629,7 @@ func (c *Conn) execSQLParams(ctx context.Context, sql string, args []any) (pgcon
 	return result.CommandTag, result.Err
 }
 
-func (c *Conn) getRows(ctx context.Context, sql string, args []any) *baseRows {
+func (c *Conn) getRows(ctx context.Context, sql string, args []any, cached bool) *baseRows {
 	r := &baseRows{}
 
 	r.ctx = ctx
@@ -645,8 +639,44 @@ func (c *Conn) getRows(ctx context.Context, sql string, args []any) *baseRows {
 	r.sql = sql
 	r.args = args
 	r.conn = c
+	r.hasCacheKey = cached
+	if cached {
+		r.cacheKey = sql
+	}
 
 	return r
+}
+
+// invalidateCachedStatementOnError is the single entry point for invalidating a cached statement after a query or
+// batch fails.
+//
+// The two caches do not behave the same way when invalidated. The description cache only records statement
+// descriptions: its entries are never prepared under a server-side name, so an invalidated entry is simply discarded
+// and re-described on the next use. The statement cache maps SQL to prepared statements that exist on the server, so
+// invalidating one queues a DEALLOCATE that runs before the next query (see deallocateInvalidatedCachedStatements).
+//
+// A statement that was never successfully prepared must therefore never be invalidated in the statement cache, because
+// that would queue a DEALLOCATE for a name the server does not know and render the connection unusable. statementOK
+// is false for a statement that was never successfully prepared (a failed parse): the entry is removed without
+// queueing a DEALLOCATE. It is true either for a statement that was actually sent to the server, or for one that was
+// successfully parsed before a later step failed, because in both cases the server holds a prepared statement that
+// must be released.
+func (c *Conn) invalidateCachedStatementOnError(sql string, statementOK bool) {
+	if sql == "" {
+		return
+	}
+
+	if statementOK {
+		if sc := c.statementCache; sc != nil {
+			sc.Invalidate(sql)
+		}
+	} else if sc := c.statementCache; sc != nil {
+		sc.Remove(sql)
+	}
+
+	if sc := c.descriptionCache; sc != nil {
+		sc.Invalidate(sql)
+	}
 }
 
 type QueryExecMode int32
@@ -800,7 +830,7 @@ optionLoop:
 		originalArgs := args
 		sql, args, err = queryRewriter.RewriteQuery(ctx, c, sql, args)
 		if err != nil {
-			rows := c.getRows(ctx, originalSQL, originalArgs)
+			rows := c.getRows(ctx, originalSQL, originalArgs, false)
 			err = fmt.Errorf("rewrite query failed: %w", err)
 			rows.fatal(err)
 			return rows, err
@@ -813,7 +843,7 @@ optionLoop:
 	}
 
 	c.eqb.reset()
-	rows := c.getRows(ctx, sql, args)
+	rows := c.getRows(ctx, sql, args, sql != "")
 
 	var err error
 	sd, explicitPreparedStatement := c.preparedStatements[sql]
@@ -1188,6 +1218,11 @@ func (c *Conn) sendBatchExtendedWithDescription(ctx context.Context, b *Batch, d
 
 	// Prepare any needed queries
 	if len(distinctNewQueries) > 0 {
+		// preparedOK records which distinct statements reached ParseComplete before the failure. A statement that parsed
+		// successfully exists on the server under its name (even if a later Describe fails) and needs a DEALLOCATE; one
+		// that never parsed left nothing on the server and must only be dropped from the client cache.
+		preparedOK := make(map[string]bool, len(distinctNewQueries))
+
 		err := func() (err error) {
 			for _, sd := range distinctNewQueries {
 				pipeline.SendPrepare(sd.Name, sd.SQL, nil)
@@ -1201,11 +1236,15 @@ func (c *Conn) sendBatchExtendedWithDescription(ctx context.Context, b *Batch, d
 				}
 			}
 
-			// If something goes wrong preparing the statements, we need to invalidate the cache entries we just added.
+			// If something goes wrong preparing the statements, discard the cache entries we just added. Statements that
+			// parsed successfully are invalidated (queueing a DEALLOCATE for the server-side statement); statements that
+			// never parsed are merely removed from the statement cache so no DEALLOCATE is queued for a name the server
+			// does not know. The description cache only holds unnamed, server-ephemeral descriptions, so its entries are
+			// always invalidated and simply re-described on the next use.
 			defer func() {
-				if err != nil && sdCache != nil {
+				if err != nil {
 					for _, sd := range distinctNewQueries {
-						sdCache.Invalidate(sd.SQL)
+						c.invalidateCachedStatementOnError(sd.SQL, preparedOK[sd.SQL])
 					}
 				}
 			}()
@@ -1218,6 +1257,10 @@ func (c *Conn) sendBatchExtendedWithDescription(ctx context.Context, b *Batch, d
 			for _, sd := range distinctNewQueries {
 				results, err := pipeline.GetResults()
 				if err != nil {
+					var pErr *pgconn.PrepareError
+					if errors.As(err, &pErr) {
+						preparedOK[sd.SQL] = pErr.ParseComplete
+					}
 					return newErrPreprocessingBatch("prepare", sd.SQL, err)
 				}
 
@@ -1229,6 +1272,7 @@ func (c *Conn) sendBatchExtendedWithDescription(ctx context.Context, b *Batch, d
 				// Fill in the previously empty / pending statement descriptions.
 				sd.ParamOIDs = resultSD.ParamOIDs
 				sd.Fields = resultSD.Fields
+				preparedOK[sd.SQL] = true
 			}
 
 			results, err := pipeline.GetResults()

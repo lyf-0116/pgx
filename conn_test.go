@@ -1828,6 +1828,66 @@ func TestConnDeallocateInvalidatedCachedStatementsInTransactionWithBatch(t *test
 	ensureConnValid(t, conn)
 }
 
+// A failed prepare in CacheDescribe mode only ever uses unnamed prepared statements. It must invalidate the
+// description cache (so the query is re-described later) but must not invalidate the statement cache, because that
+// would queue a DEALLOCATE for a name the server was never told about and break the connection before the next query.
+func TestConnCacheDescribePrepareFailureDoesNotDeallocateStatementCache(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	config := mustParseConfig(t, os.Getenv("PGX_TEST_DATABASE"))
+	config.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe
+
+	conn := mustConnect(t, config)
+	defer closeConn(t, conn)
+
+	// Establish a working cached query first.
+	var n int32
+	err := conn.QueryRow(ctx, "select $1::int", 1).Scan(&n)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n)
+
+	// A syntax error fails the unnamed describe/parse without creating a named statement on the server. Before the fix
+	// the statement cache was invalidated for this SQL, queuing a DEALLOCATE for a name the server did not know.
+	_, err = conn.Exec(ctx, "select 1 1")
+	require.Error(t, err)
+
+	// A spurious DEALLOCATE would surface here as a failed deallocation / broken connection.
+	err = conn.QueryRow(ctx, "select $1::int", 7).Scan(&n)
+	require.NoError(t, err)
+	require.EqualValues(t, 7, n)
+
+	ensureConnValid(t, conn)
+}
+
+// Rows handed back for a closed transaction are sentinel rows with no cache key. Closing them after an error must not
+// invalidate any cached statement; previously the empty SQL text was the guard and the caches were keyed by it.
+func TestConnClosedTransactionRowsDoNotInvalidateCache(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	conn := mustConnectString(t, os.Getenv("PGX_TEST_DATABASE"))
+	defer closeConn(t, conn)
+
+	tx, err := conn.Begin(ctx)
+	require.NoError(t, err)
+
+	// Prime both caches with a valid query.
+	_, err = tx.Exec(ctx, "select $1::int", 1)
+	require.NoError(t, err)
+
+	require.NoError(t, tx.Rollback(ctx))
+
+	// Querying the closed transaction returns an already-closed sentinel row.
+	rows, err := tx.Query(ctx, "select $1::int", 1)
+	require.ErrorIs(t, err, pgx.ErrTxClosed)
+	rows.Close()
+
+	ensureConnValid(t, conn)
+}
+
 func TestErrNoRows(t *testing.T) {
 	t.Parallel()
 

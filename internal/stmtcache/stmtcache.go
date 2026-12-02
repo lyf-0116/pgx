@@ -26,6 +26,11 @@ type Cache interface {
 	// Invalidate invalidates statement description identified by sql. Does nothing if not found.
 	Invalidate(sql string)
 
+	// Remove removes the statement description identified by sql without recording it as invalidated. Unlike Invalidate
+	// it does not queue the statement for any later cleanup (such as a DEALLOCATE). Use it to discard an entry that was
+	// never successfully prepared on the server. Does nothing if not found.
+	Remove(sql string)
+
 	// InvalidateAll invalidates all statement descriptions.
 	InvalidateAll()
 

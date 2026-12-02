@@ -162,6 +162,11 @@ type baseRows struct {
 	ctx         context.Context
 	startTime   time.Time
 	sql         string
+	// cacheKey records whether this query participates in statement/description caching and the key (SQL text) it is
+	// cached under. It is captured at construction so that an empty SQL text cannot be mistaken for "not cached": a
+	// closed sentinel row (e.g. a closed transaction) is built without a key and must never touch the caches.
+	cacheKey    string
+	hasCacheKey bool
 	args        []any
 	rowCount    int
 }
@@ -192,14 +197,8 @@ func (rows *baseRows) Close() {
 		}
 	}
 
-	if rows.err != nil && rows.conn != nil && rows.sql != "" {
-		if sc := rows.conn.statementCache; sc != nil {
-			sc.Invalidate(rows.sql)
-		}
-
-		if sc := rows.conn.descriptionCache; sc != nil {
-			sc.Invalidate(rows.sql)
-		}
+	if rows.err != nil && rows.conn != nil && rows.hasCacheKey {
+		rows.conn.invalidateCachedStatementOnError(rows.cacheKey, true)
 	}
 
 	if rows.batchTracer != nil {
@@ -217,6 +216,8 @@ func (rows *baseRows) Close() {
 	rows.scanTypes = nil
 	rows.ctx = nil
 	rows.sql = ""
+	rows.cacheKey = ""
+	rows.hasCacheKey = false
 	rows.args = nil
 }
 

@@ -2824,7 +2824,10 @@ func (p *Pipeline) getResults() (results any, err error) {
 func (p *Pipeline) getResultsPrepare() (*StatementDescription, error) {
 	err := p.receiveParseComplete("Prepare")
 	if err != nil {
-		return nil, err
+		// The Parse step failed before producing a ParseComplete, so no statement was created on the server. Mirror
+		// PgConn.Prepare by wrapping the error so callers can tell this apart from a failure after Parse (for example
+		// during Describe), which leaves a prepared statement on the server that must be deallocated.
+		return nil, &PrepareError{err: err, ParseComplete: false}
 	}
 
 	psd := &StatementDescription{}
@@ -2841,7 +2844,8 @@ func (p *Pipeline) getResultsPrepare() (*StatementDescription, error) {
 	case *pgproto3.ErrorResponse:
 		pgErr := ErrorResponseToPgError(msg)
 		p.state.HandleError(pgErr)
-		return nil, pgErr
+		// Parse already completed: the statement exists on the server even though Describe failed.
+		return nil, &PrepareError{err: pgErr, ParseComplete: true}
 	default:
 		return nil, p.handleUnexpectedMessage("Prepare ParameterDescription", msg)
 	}
@@ -2865,7 +2869,8 @@ func (p *Pipeline) getResultsPrepare() (*StatementDescription, error) {
 	case *pgproto3.ErrorResponse:
 		pgErr := ErrorResponseToPgError(msg)
 		p.state.HandleError(pgErr)
-		return nil, pgErr
+		// Parse already completed: the statement exists on the server even though Describe failed.
+		return nil, &PrepareError{err: pgErr, ParseComplete: true}
 	default:
 		return nil, p.handleUnexpectedMessage("Prepare RowDescription", msg)
 	}

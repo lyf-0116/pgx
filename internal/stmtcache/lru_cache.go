@@ -92,6 +92,20 @@ func (c *LRUCache) Invalidate(sql string) {
 	c.freeNode(node)
 }
 
+// Remove drops the statement description identified by sql without recording it as invalidated. Unlike Invalidate it
+// does not queue the statement for a later DEALLOCATE, so it is safe for statements that were never prepared on the
+// server. Does nothing if not found.
+func (c *LRUCache) Remove(sql string) {
+	node, ok := c.m[sql]
+	if !ok {
+		return
+	}
+	delete(c.m, sql)
+	c.unlink(node)
+	c.len--
+	c.freeNode(node)
+}
+
 // InvalidateAll invalidates all statement descriptions.
 func (c *LRUCache) InvalidateAll() {
 	for node := c.head.next; node != c.tail; {

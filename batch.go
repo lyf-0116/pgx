@@ -212,7 +212,7 @@ func (br *batchResults) Query() (Rows, error) {
 		return &baseRows{err: alreadyClosedErr, closed: true}, alreadyClosedErr
 	}
 
-	rows := br.conn.getRows(br.ctx, query, arguments)
+	rows := br.conn.getRows(br.ctx, query, arguments, true)
 	rows.batchTracer = br.conn.batchTracer
 
 	if !br.mrr.NextResult() {
@@ -403,7 +403,7 @@ func (br *pipelineBatchResults) Query() (Rows, error) {
 		return &baseRows{err: err, closed: true}, err
 	}
 
-	rows := br.conn.getRows(br.ctx, query, arguments)
+	rows := br.conn.getRows(br.ctx, query, arguments, true)
 	rows.batchTracer = br.conn.batchTracer
 	br.lastRows = rows
 
@@ -537,7 +537,7 @@ func (br *emptyBatchResults) Query() (Rows, error) {
 		return &baseRows{err: alreadyClosedErr, closed: true}, alreadyClosedErr
 	}
 
-	rows := br.conn.getRows(context.Background(), "", nil)
+	rows := br.conn.getRows(context.Background(), "", nil, false)
 	rows.err = errors.New("no more results in batch")
 	rows.closed = true
 	return rows, rows.err
@@ -602,18 +602,14 @@ func FailedBatchResults(b *Batch, err error) BatchResults {
 
 // invalidates statement and description caches on batch results error
 func invalidateCachesOnBatchResultsError(conn *Conn, b *Batch, err error) {
-	if err != nil && conn != nil && b != nil {
-		if sc := conn.statementCache; sc != nil {
-			for _, bi := range b.QueuedQueries {
-				sc.Invalidate(bi.SQL)
-			}
-		}
+	if err == nil || conn == nil || b == nil {
+		return
+	}
 
-		if sc := conn.descriptionCache; sc != nil {
-			for _, bi := range b.QueuedQueries {
-				sc.Invalidate(bi.SQL)
-			}
-		}
+	// These results were actually sent to the server, so any cached prepared statement must be deallocated. The SQL
+	// text is the (possibly rewritten) string recorded on the QueuedQuery when the batch was sent.
+	for _, bi := range b.QueuedQueries {
+		conn.invalidateCachedStatementOnError(bi.SQL, true)
 	}
 }
 
