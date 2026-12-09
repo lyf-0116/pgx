@@ -1618,6 +1618,9 @@ func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (Co
 				pgConn.status = connStatusClosed
 				pgConn.conn.Close()
 				close(pgConn.cleanupDone)
+				// Release the copy data goroutine's abort watch before returning;
+				// it is unblocked from a blocked read on r by the caller closing r.
+				close(abortCopyChan)
 				return CommandTag{}, normalizeTimeoutError(ctx, err)
 			}
 			// peekMessage never returns err in the bufferingReceive mode - it only forwards the bufferingReceive variables.
@@ -1663,6 +1666,16 @@ func (pgConn *PgConn) CopyFrom(ctx context.Context, r io.Reader, sql string) (Co
 
 		switch msg := msg.(type) {
 		case *pgproto3.ReadyForQuery:
+			// When the copy was aborted because the reader failed (in the pgx
+			// CopyFrom path this is the CopyFromSource reporting its own error,
+			// e.g. a pagination timeout), copyErr is the original source error
+			// carried through the io.Pipe. pgErr is only the server's ErrorResponse
+			// to the CopyFail message we sent, so returning it would hide the
+			// caller's error. The CopyFail exchange has completed and the
+			// connection is idle again; hand the original error back verbatim.
+			if copyErr != nil && copyErr != io.EOF {
+				return commandTag, copyErr
+			}
 			return commandTag, pgErr
 		case *pgproto3.CommandComplete:
 			commandTag = pgConn.makeCommandTag(msg.CommandTag)
