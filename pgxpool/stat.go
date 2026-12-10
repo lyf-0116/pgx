@@ -12,6 +12,7 @@ type Stat struct {
 	newConnsCount        int64
 	lifetimeDestroyCount int64
 	idleDestroyCount     int64
+	busyAcquireCount     int64
 }
 
 // AcquireCount returns the cumulative count of successful acquires from the pool.
@@ -34,6 +35,13 @@ func (s *Stat) AcquiredConns() int32 {
 // that were canceled by a context.
 func (s *Stat) CanceledAcquireCount() int64 {
 	return s.s.CanceledAcquireCount()
+}
+
+// BusyAcquireCount returns the cumulative number of non-blocking
+// [Pool.TryAcquire] calls rejected because no connection was immediately
+// available.
+func (s *Stat) BusyAcquireCount() int64 {
+	return s.busyAcquireCount
 }
 
 // ConstructingConns returns the number of conns with construction in progress in

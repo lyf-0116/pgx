@@ -21,9 +21,11 @@ func (c *Conn) Release() {
 		return
 	}
 
-	conn := c.Conn()
+	cr := c.connResource()
+	conn := cr.conn
 	res := c.res
 	c.res = nil
+	cr.released = true
 
 	if c.p.releaseTracer != nil {
 		c.p.releaseTracer.TraceRelease(c.p, TraceReleaseData{Conn: conn})

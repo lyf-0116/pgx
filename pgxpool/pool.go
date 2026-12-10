@@ -3,6 +3,7 @@ package pgxpool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"runtime"
 	"strconv"
@@ -23,6 +24,14 @@ var (
 	defaultMaxConnIdleTime   = time.Minute * 30
 	defaultHealthCheckPeriod = time.Minute
 	defaultPingTimeout       = time.Duration(0)
+
+	// ErrPoolBusy is returned by Pool.TryAcquire when a connection cannot be
+	// handed out immediately. Pool.Acquire continues to wait according to its
+	// context and the optional MaxAcquireWait configuration.
+	ErrPoolBusy = errors.New("pgxpool: pool is saturated and no connection is immediately available")
+
+	// ErrAcquireTimeout wraps the deadline imposed by Config.MaxAcquireWait.
+	ErrAcquireTimeout = errors.New("pgxpool: timed out waiting for a connection")
 )
 
 type connResource struct {
@@ -31,6 +40,7 @@ type connResource struct {
 	poolRows   []poolRow
 	poolRowss  []poolRows
 	maxAgeTime time.Time
+	released   bool
 }
 
 func (cr *connResource) getConn(p *Pool, res *puddle.Resource[*connResource]) *Conn {
@@ -80,6 +90,7 @@ type Pool struct {
 	newConnsCount        atomic.Int64
 	lifetimeDestroyCount atomic.Int64
 	idleDestroyCount     atomic.Int64
+	busyAcquireCount     atomic.Int64
 
 	p                     *puddle.Pool[*connResource]
 	config                *Config
@@ -97,6 +108,7 @@ type Pool struct {
 	maxConnIdleTime       time.Duration
 	healthCheckPeriod     time.Duration
 	pingTimeout           time.Duration
+	maxAcquireWait        time.Duration
 
 	healthCheckMu    sync.Mutex
 	healthCheckTimer *time.Timer
@@ -179,6 +191,14 @@ type Config struct {
 	// it is canceled.
 	PingTimeout time.Duration
 
+	// MaxAcquireWait limits how long Acquire waits for a connection when the
+	// pool is full or a new connection is being constructed. It is combined
+	// with the caller's context deadline, so the shorter deadline wins. Zero
+	// (the default) preserves the historical behavior of waiting until the
+	// caller's context is canceled. Use TryAcquire for an immediate
+	// non-blocking rejection at saturation.
+	MaxAcquireWait time.Duration
+
 	// MaxConns is the maximum size of the pool. The default is the greater of 4 or runtime.NumCPU().
 	MaxConns int32
 
@@ -259,6 +279,7 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 		maxConnLifetimeJitter: config.MaxConnLifetimeJitter,
 		maxConnIdleTime:       config.MaxConnIdleTime,
 		pingTimeout:           config.PingTimeout,
+		maxAcquireWait:        config.MaxAcquireWait,
 		healthCheckPeriod:     config.HealthCheckPeriod,
 		healthCheckChan:       make(chan struct{}, 1),
 		closeChan:             make(chan struct{}),
@@ -364,6 +385,7 @@ func NewWithConfig(ctx context.Context, config *Config) (*Pool, error) {
 //   - pool_health_check_period: duration string (default 1 minute)
 //   - pool_max_conn_lifetime_jitter: duration string (default 0)
 //   - pool_ping_timeout: duration string (default 0, meaning no timeout)
+//   - pool_max_acquire_wait: duration string (default 0, meaning wait until context cancellation)
 //
 // See Config for definitions of these arguments.
 //
@@ -475,6 +497,18 @@ func ParseConfig(connString string) (*Config, error) {
 		config.PingTimeout = defaultPingTimeout
 	}
 
+	if s, ok := config.ConnConfig.Config.RuntimeParams["pool_max_acquire_wait"]; ok {
+		delete(connConfig.Config.RuntimeParams, "pool_max_acquire_wait")
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return nil, pgconn.NewParseConfigError(connString, "cannot parse pool_max_acquire_wait", err)
+		}
+		if d < 0 {
+			return nil, pgconn.NewParseConfigError(connString, "pool_max_acquire_wait too small", err)
+		}
+		config.MaxAcquireWait = d
+	}
+
 	return config, nil
 }
 
@@ -493,6 +527,25 @@ func (p *Pool) isExpired(res *puddle.Resource[*connResource]) bool {
 	}
 	return time.Now().After(res.Value().maxAgeTime)
 }
+
+// checkBorrowedTransport performs a non-writing read probe before a pooled
+// connection is returned. A reset or closed transport is destroyed and the
+// acquisition loop tries another resource. A read timeout on an otherwise
+// idle connection is expected and does not fail the borrow; the configured
+// ShouldPing path still provides an active protocol check when needed.
+func (p *Pool) checkBorrowedTransport(res *puddle.Resource[*connResource]) bool {
+	cr := res.Value()
+	if !cr.released || res.IdleDuration() < transportProbeMinIdle {
+		return true
+	}
+	if err := cr.conn.PgConn().CheckConn(); err != nil {
+		res.Destroy()
+		return false
+	}
+	return true
+}
+
+const transportProbeMinIdle = 25 * time.Millisecond
 
 func (p *Pool) triggerHealthCheck() {
 	const healthCheckDelay = 500 * time.Millisecond
@@ -625,7 +678,22 @@ func (p *Pool) createIdleResources(parentCtx context.Context, targetResources in
 }
 
 // Acquire returns a connection ([Conn]) from the [Pool].
-func (p *Pool) Acquire(ctx context.Context) (c *Conn, err error) {
+//
+// By default Acquire waits for a connection until ctx is canceled. When
+// Config.MaxAcquireWait is positive, that shorter bounded wait applies.
+func (p *Pool) Acquire(ctx context.Context) (*Conn, error) {
+	return p.acquire(ctx, false)
+}
+
+// TryAcquire returns an idle connection if one is immediately available. If
+// the pool is saturated or no valid idle connection can be borrowed without
+// waiting, it returns [ErrPoolBusy]. The returned connection is owned by the
+// caller and must be released with [Conn.Release].
+func (p *Pool) TryAcquire(ctx context.Context) (*Conn, error) {
+	return p.acquire(ctx, true)
+}
+
+func (p *Pool) acquire(ctx context.Context, immediate bool) (c *Conn, err error) {
 	if p.acquireTracer != nil {
 		ctx = p.acquireTracer.TraceAcquireStart(ctx, p, TraceAcquireStartData{})
 		defer func() {
@@ -637,13 +705,35 @@ func (p *Pool) Acquire(ctx context.Context) (c *Conn, err error) {
 		}()
 	}
 
+	acquireCtx := ctx
+	var cancelAcquire context.CancelFunc
+	if !immediate && p.maxAcquireWait > 0 {
+		acquireCtx, cancelAcquire = context.WithTimeout(ctx, p.maxAcquireWait)
+		defer cancelAcquire()
+	}
+
 	// Try to acquire from the connection pool up to maxConns + 1 times, so that
 	// any that fatal errors would empty the pool and still at least try 1 fresh
 	// connection.
 	for range int(p.maxConns) + 1 {
-		res, err := p.p.Acquire(ctx)
-		if err != nil {
-			return nil, err
+		var res *puddle.Resource[*connResource]
+		if immediate {
+			res, err = p.p.TryAcquire(ctx)
+			if err != nil {
+				if errors.Is(err, puddle.ErrNotAvailable) {
+					p.busyAcquireCount.Add(1)
+					return nil, ErrPoolBusy
+				}
+				return nil, err
+			}
+		} else {
+			res, err = p.p.Acquire(acquireCtx)
+			if err != nil {
+				if p.maxAcquireWait > 0 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+					return nil, fmt.Errorf("%w after %s: %w", ErrAcquireTimeout, p.maxAcquireWait, err)
+				}
+				return nil, err
+			}
 		}
 
 		cr := res.Value()
@@ -658,12 +748,16 @@ func (p *Pool) Acquire(ctx context.Context) (c *Conn, err error) {
 		}
 
 		shouldPingParams := ShouldPingParams{Conn: cr.conn, IdleDuration: res.IdleDuration()}
-		if p.shouldPing(ctx, shouldPingParams) {
+		pingRequired := p.shouldPing(acquireCtx, shouldPingParams)
+		if !pingRequired && !p.checkBorrowedTransport(res) {
+			continue
+		}
+		if pingRequired {
 			pingErrChan := make(chan error, 1)
-			pingCtx, cancelPing := context.WithCancel(context.WithoutCancel(ctx))
+			pingCtx, cancelPing := context.WithCancel(context.WithoutCancel(acquireCtx))
 			go func() {
 				defer cancelPing()
-				if deadline, ok := ctx.Deadline(); ok {
+				if deadline, ok := acquireCtx.Deadline(); ok {
 					var cancel context.CancelFunc
 					pingCtx, cancel = context.WithDeadline(pingCtx, deadline)
 					defer cancel()
@@ -682,7 +776,7 @@ func (p *Pool) Acquire(ctx context.Context) (c *Conn, err error) {
 					res.Destroy()
 					continue
 				}
-			case <-ctx.Done():
+			case <-acquireCtx.Done():
 				go func() {
 					// Let a healthy ping finish, but do not retain an abandoned
 					// resource forever when neither context has a deadline.
@@ -691,15 +785,22 @@ func (p *Pool) Acquire(ctx context.Context) (c *Conn, err error) {
 					if err := <-pingErrChan; err != nil {
 						res.Destroy()
 					} else {
+						res.Value().released = true
 						res.Release()
 					}
 				}()
-				return nil, ctx.Err()
+				if immediate {
+					return nil, acquireCtx.Err()
+				}
+				if p.maxAcquireWait > 0 && errors.Is(acquireCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+					return nil, fmt.Errorf("%w after %s: %w", ErrAcquireTimeout, p.maxAcquireWait, acquireCtx.Err())
+				}
+				return nil, acquireCtx.Err()
 			}
 		}
 
 		if p.prepareConn != nil {
-			ok, err := p.prepareConn(ctx, cr.conn)
+			ok, err := p.prepareConn(acquireCtx, cr.conn)
 			if !ok {
 				res.Destroy()
 			}
@@ -771,6 +872,7 @@ func (p *Pool) Stat() *Stat {
 		newConnsCount:        p.newConnsCount.Load(),
 		lifetimeDestroyCount: p.lifetimeDestroyCount.Load(),
 		idleDestroyCount:     p.idleDestroyCount.Load(),
+		busyAcquireCount:     p.busyAcquireCount.Load(),
 	}
 }
 
